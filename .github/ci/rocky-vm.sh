@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 
-artifact=$(realpath "${1:?usage: rocky-vm.sh SIGNED_ARTIFACT_DIR}")
+artifact=$(realpath "${1:?usage: rocky-vm.sh SIGNED_ARTIFACT_DIR LEGACY_RPM_DIR}")
+legacy=$(realpath "${2:?usage: rocky-vm.sh SIGNED_ARTIFACT_DIR LEGACY_RPM_DIR}")
 tests=$(realpath tests/packaging)
 work=$(mktemp -d)
 cd "$work"
@@ -21,13 +22,6 @@ ssh-keygen -q -t ed25519 -N '' -f guest-key
 printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat guest-key.pub)" > user-data
 printf 'instance-id: gpu-unlock-ci\nlocal-hostname: gpu-unlock-ci\n' > meta-data
 cloud-localds seed.img user-data meta-data
-
-mkdir legacy
-for package in x86_64/gpu-unlock-kmod-2.0.0-1.scarcemedia.6.el9.x86_64.rpm \
-               noarch/gpu-unlock-firmware-2.0.0-1.scarcemedia.6.el9.noarch.rpm; do
-    curl -fsSL --retry 3 -o "legacy/${package##*/}" \
-        "https://nexus.custenborder.com/repository/gpu-unlock/$package"
-done
 
 accel=(-accel 'tcg,thread=multi' -cpu max)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=(-accel kvm -cpu host); fi
@@ -65,10 +59,10 @@ reboot_guest() {
 
 wait_for_boot
 "${ssh_guest[@]}" sudo cloud-init status --wait
-scp -r "${options[@]}" -P "$port" "$artifact" legacy "$tests" "$guest:"
+scp -r "${options[@]}" -P "$port" "$artifact" "$legacy" "$tests" "$guest:"
 "${ssh_guest[@]}" sudo bash packaging/rocky-upgrade.sh prepare
 reboot_guest
-"${ssh_guest[@]}" sudo bash packaging/rocky-upgrade.sh migrate "${artifact##*/}" legacy
+"${ssh_guest[@]}" sudo bash packaging/rocky-upgrade.sh migrate "${artifact##*/}" "${legacy##*/}"
 reboot_guest
 "${ssh_guest[@]}" sudo bash packaging/rocky-upgrade.sh fallback
-"${ssh_guest[@]}" sudo bash packaging/rocky-upgrade.sh restore legacy
+"${ssh_guest[@]}" sudo bash packaging/rocky-upgrade.sh restore "${legacy##*/}"

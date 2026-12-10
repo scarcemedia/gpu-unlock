@@ -82,6 +82,23 @@ jobs:
             build/rpm/RPMS/*/*.rpm
             packaging/rpm/RPM-GPG-KEY-scarcemedia
 
+      # Nexus is reachable from the self-hosted runner.
+      - name: Fetch legacy migration fixtures
+        id: legacy
+        run: |
+          directory=$(mktemp -d "$RUNNER_TEMP/gpu-unlock-legacy.XXXXXX")
+          for package in x86_64/gpu-unlock-kmod-2.0.0-1.scarcemedia.6.el9.x86_64.rpm \
+                         noarch/gpu-unlock-firmware-2.0.0-1.scarcemedia.6.el9.noarch.rpm; do
+            curl -fsSL --retry 3 -o "$directory/${package##*/}" \
+              "https://nexus.custenborder.com/repository/gpu-unlock/$package"
+          done
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gpu-unlock-legacy-${{ github.run_number }}
+          if-no-files-found: error
+          path: ${{ steps.legacy.outputs.directory }}/*.rpm
+
   verify:
     name: Verify Rocky kernel update and migration
     needs: rpm
@@ -95,11 +112,15 @@ jobs:
         with:
           name: gpu-unlock-rpms-${{ github.run_number }}
           path: signed
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: gpu-unlock-legacy-${{ github.run_number }}
+          path: legacy
       - name: Test the signed RPMs in a disposable Rocky guest
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
-          bash .github/ci/rocky-vm.sh signed
+          bash .github/ci/rocky-vm.sh signed legacy
 
   publish:
     name: Publish verified RPMs to Nexus
