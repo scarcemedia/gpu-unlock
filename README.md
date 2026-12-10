@@ -152,6 +152,10 @@ pbuilder) needs `GPU_UNLOCK_INPUTS` pointing at that cache.
 The `make dist` archive, the Debian source package and the `.nosrc.rpm`
 contain no NVIDIA archives or generated firmware.
 
+For Rocky Linux 9 nodes, use the signed `gpu-unlock-dkms` and
+`gpu-unlock-firmware` RPMs. See [Rocky Linux 9 DKMS RPMs](docs/rocky-dkms.md)
+for migration, kernel updates and rollback.
+
 ## How it works
 
 This Linux kernel module combines the cmpunlocker's V67/PLM technique with the

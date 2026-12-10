@@ -17,13 +17,12 @@ concurrency:
 
 jobs:
   rpm:
+    name: Build and sign Rocky RPMs
     if: github.repository == 'scarcemedia/gpu-unlock' && github.ref == 'refs/heads/main'
     runs-on:
       group: gpu-unlock
       labels: [self-hosted, Linux, X64]
     timeout-minutes: 45
-    env:
-      KERNEL_VERSION: 5.14.0-687.65.1.el9_8.x86_64
     defaults:
       run:
         shell: bash
@@ -32,46 +31,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check Nexus credentials
-        if: inputs.publish
-        env:
-          NEXUS_USERNAME: ${{ secrets.NEXUS_USERNAME }}
-          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
-        run: |
-          test -n "$NEXUS_USERNAME" || { echo 'Missing NEXUS_USERNAME secret'; exit 1; }
-          test -n "$NEXUS_PASSWORD" || { echo 'Missing NEXUS_PASSWORD secret'; exit 1; }
-
-      - name: Check the target Rocky kernel
+      - name: Check the Rocky build environment
         run: |
           source /etc/os-release
           test "$ID" = rocky
           test "${VERSION_ID%%.*}" = 9
-          test "$(uname -r)" = "$KERNEL_VERSION"
-          rpm -q "kernel-devel-$KERNEL_VERSION"
 
       - name: Build RPMs
         run: |
           sed -i "s/^Release:.*/Release: 1.scarcemedia.${GITHUB_RUN_NUMBER}%{?dist}/" packaging/rpm/gpu-unlock.spec
           make rpm
 
-      - name: Verify the packaged precompiled module
-        run: |
-          module_rpm=(build/rpm/RPMS/x86_64/gpu-unlock-kmod-*.rpm)
-          test "${#module_rpm[@]}" -eq 1
-          test -f "${module_rpm[0]}"
-          test "$(rpm -qp --queryformat '%{ARCH}' "${module_rpm[0]}")" = x86_64
-          requirements=$(rpm -qp --requires "${module_rpm[0]}")
-          grep -Fx "kernel-uname-r = $KERNEL_VERSION" <<< "$requirements"
-          if grep -Eq '^(dkms|gcc|make|kernel-devel)( |$)' <<< "$requirements"; then
-            echo 'The precompiled module must not require build tools on the target host'
-            exit 1
-          fi
-          extract=$(mktemp -d "$RUNNER_TEMP/gpu-unlock-module.XXXXXX")
-          trap 'rm -rf -- "$extract"' EXIT
-          rpm2cpio "${module_rpm[0]}" | cpio --extract --make-directories --quiet --directory "$extract"
-          module="$extract/usr/lib/modules/$KERNEL_VERSION/extra/gpu-unlock/gpu_unlock.ko"
-          vermagic=$(modinfo -F vermagic "$module")
-          test "${vermagic%% *}" = "$KERNEL_VERSION"
+      - name: Verify the DKMS and firmware payloads
+        run: bash tests/packaging/rocky-rpms.sh build/rpm/RPMS
 
       - name: Sign and verify RPMs
         env:
@@ -94,7 +66,11 @@ jobs:
             --addsign build/rpm/RPMS/*/*.rpm
           rpm --dbpath "$GNUPGHOME/rpmdb" --initdb
           rpm --dbpath "$GNUPGHOME/rpmdb" --import packaging/rpm/RPM-GPG-KEY-scarcemedia
-          rpm --dbpath "$GNUPGHOME/rpmdb" --checksig build/rpm/RPMS/*/*.rpm
+          for file in build/rpm/RPMS/*/*.rpm; do
+            result=$(rpm --dbpath "$GNUPGHOME/rpmdb" --checksig "$file")
+            echo "$result"
+            grep -F 'digests signatures OK' <<< "$result"
+          done
           rpm --dbpath "$GNUPGHOME/rpmdb" -qp --queryformat '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n' build/rpm/RPMS/*/*.rpm
 
       - name: Save signed RPMs and public key
@@ -106,14 +82,65 @@ jobs:
             build/rpm/RPMS/*/*.rpm
             packaging/rpm/RPM-GPG-KEY-scarcemedia
 
+  verify:
+    name: Verify Rocky kernel update and migration
+    needs: rpm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: gpu-unlock-rpms-${{ github.run_number }}
+          path: signed
+      - name: Test the signed RPMs in a disposable Rocky guest
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          bash .github/ci/rocky-vm.sh signed
+
+  publish:
+    name: Publish verified RPMs to Nexus
+    needs: verify
+    if: inputs.publish && github.repository == 'scarcemedia/gpu-unlock' && github.ref == 'refs/heads/main'
+    runs-on:
+      group: gpu-unlock
+      labels: [self-hosted, Linux, X64]
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Create a fresh artifact directory
+        id: artifact
+        run: |
+          directory=$(mktemp -d "$RUNNER_TEMP/gpu-unlock-rpms.XXXXXX")
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: gpu-unlock-rpms-${{ github.run_number }}
+          path: ${{ steps.artifact.outputs.directory }}
       - name: Publish to Nexus
-        if: inputs.publish
         env:
+          ARTIFACT_DOWNLOAD_DIR: ${{ steps.artifact.outputs.directory }}
           NEXUS_USERNAME: ${{ secrets.NEXUS_USERNAME }}
           NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
           NEXUS_URL: https://nexus.custenborder.com/service/rest/v1/components?repository=gpu-unlock
         run: |
-          for file in build/rpm/RPMS/*/*.rpm; do
+          test -n "$NEXUS_USERNAME" || { echo 'Missing NEXUS_USERNAME secret'; exit 1; }
+          test -n "$NEXUS_PASSWORD" || { echo 'Missing NEXUS_PASSWORD secret'; exit 1; }
+          shopt -s nullglob
+          root="$ARTIFACT_DOWNLOAD_DIR/build/rpm/RPMS"
+          rpms=("$root"/*/*.rpm)
+          dkms=("$root"/noarch/gpu-unlock-dkms-*.noarch.rpm)
+          firmware=("$root"/noarch/gpu-unlock-firmware-*.noarch.rpm)
+          if (( ${#rpms[@]} != 2 || ${#dkms[@]} != 1 || ${#firmware[@]} != 1 )); then
+            echo 'Expected only the verified DKMS and firmware RPMs' >&2
+            exit 1
+          fi
+          for file in "${rpms[@]}"; do
             directory=$(basename "$(dirname "$file")")
             curl --fail-with-body --silent --show-error \
               --user "$NEXUS_USERNAME:$NEXUS_PASSWORD" \
