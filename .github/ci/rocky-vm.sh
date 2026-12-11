@@ -20,7 +20,7 @@ qemu-img create -q -f qcow2 -F qcow2 -b "$image" rocky.qcow2 16G
 ssh-keygen -q -t ed25519 -N '' -f guest-key
 printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat guest-key.pub)" > user-data
 printf 'instance-id: gpu-unlock-ci\nlocal-hostname: gpu-unlock-ci\n' > meta-data
-cloud-localds seed.img user-data meta-data
+xorriso -as mkisofs -quiet -output seed.img -volid cidata -joliet -rock user-data meta-data
 
 mkdir legacy
 for package in x86_64/gpu-unlock-kmod-2.0.0-1.scarcemedia.6.el9.x86_64.rpm \
@@ -32,7 +32,7 @@ done
 accel=(-accel 'tcg,thread=multi' -cpu max)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=(-accel kvm -cpu host); fi
 port=22222
-qemu-system-x86_64 "${accel[@]}" -smp 4 -m 4096 -display none -serial file:serial.log \
+/usr/libexec/qemu-kvm "${accel[@]}" -smp 4 -m 4096 -display none -serial file:serial.log \
     -daemonize -pidfile qemu.pid \
     -drive file=rocky.qcow2,format=qcow2,if=virtio \
     -drive file=seed.img,format=raw,if=virtio,readonly=on \
